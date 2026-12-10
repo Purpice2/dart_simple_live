@@ -9,7 +9,7 @@ on:
 jobs:
   # 仅打包Android
   build-android:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     permissions:
       contents: write
