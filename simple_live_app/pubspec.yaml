@@ -20,7 +20,9 @@ dependencies:
   logger: ^2.6.2 #日志
   intl: ^0.20.2 #国际化
   qr_flutter: ^4.1.0 #二维码生成
-  dynamic_color: ^1.8.1 #动态颜色
+  # 锁定 1.8.1：1.9.0+ 的 android/build.gradle.kts 使用 kotlin { compilerOptions }
+  # 但只 apply 了 com.android.library，AGP 8.9 下报 Unresolved reference: kotlin
+  dynamic_color: 1.8.1 #动态颜色
   path: any
   collection: any
   udp: ^5.0.3 #UDP
@@ -62,8 +64,13 @@ dependencies:
   floating: ^6.0.0 #PIP画中画
   flutter_inappwebview: ^6.1.5 #WebView
   connectivity_plus: ^7.0.0 #网络状态
-  qr_code_scanner_plus: ^2.0.14 #二维码扫描
-  volume_controller: ^3.4.0 #音量控制
+  # 锁定 2.1.2：2.2.0+ 的 android/build.gradle 使用 kotlin { compilerOptions }
+  # 但只 apply 了 com.android.library，AGP 8.9 下报
+  # Could not find method kotlin() / Unresolved reference: kotlin
+  qr_code_scanner_plus: 2.1.2 #二维码扫描
+  # 锁定 3.5.0：3.6.0+ 的 android/build.gradle 使用 kotlin { compilerOptions }
+  # 但未 apply Kotlin 插件，AGP 8.9 下报 Could not find method kotlin()
+  volume_controller: 3.5.0 #音量控制
 
   # 网络相关
   shelf: ^1.4.2
