@@ -235,6 +235,24 @@ class PlayerController extends BaseController
   StreamSubscription? _widthSubscription;
   StreamSubscription? _heightSubscription;
   StreamSubscription? _logSubscription;
+  StreamSubscription? _bufferingSubscription;
+
+  /// 卡缓冲看门狗：缓冲持续超过该时长则判定为卡死并自动恢复
+  static const kBufferingTimeout = Duration(seconds: 15);
+
+  /// 自动恢复后的宽限期，避免恢复动作本身引起的重新缓冲被再次判定
+  static const kBufferingGrace = Duration(seconds: 20);
+
+  /// 连续自动恢复的最大次数，超过后交由子类兜底（如切换线路）
+  static const kBufferingMaxRecover = 3;
+
+  Timer? _bufferingTimer;
+  Timer? _bufferingGraceTimer;
+  int _bufferingRecoverCount = 0;
+  DateTime? _lastBufferingRecoverAt;
+
+  /// 两次卡缓冲恢复间隔超过该时长，视为新的卡顿，重新累计次数
+  static const kBufferingRecoverWindow = Duration(minutes: 2);
 
   void initStream() {
     _errorSubscription = player.stream.error.listen((event) {
@@ -268,6 +286,16 @@ class PlayerController extends BaseController
       // isVertical.value =
       //     (player.state.height ?? 9) > (player.state.width ?? 16);
     });
+
+    // 卡缓冲看门狗：media_kit 在缓冲卡死时既不发 error 也不发 completed，
+    // 只能靠 buffering 流长时间为 true 来判断并自动恢复
+    _bufferingSubscription = player.stream.buffering.listen((event) {
+      if (event) {
+        _startBufferingWatch();
+      } else {
+        _stopBufferingWatch();
+      }
+    });
   }
 
   void disposeStream() {
@@ -276,7 +304,83 @@ class PlayerController extends BaseController
     _widthSubscription?.cancel();
     _heightSubscription?.cancel();
     _logSubscription?.cancel();
+    _bufferingSubscription?.cancel();
+    _bufferingTimer?.cancel();
+    _bufferingTimer = null;
+    _bufferingGraceTimer?.cancel();
+    _bufferingGraceTimer = null;
   }
+
+  /// 缓冲开始：启动卡死计时。恢复动作后的宽限期内不重复计时，
+  /// 否则重开造成的重新缓冲会被立刻再次判定为卡死。
+  void _startBufferingWatch() {
+    if (_bufferingGraceTimer != null) {
+      return;
+    }
+    if (_bufferingTimer != null) {
+      return;
+    }
+    _bufferingTimer = Timer(kBufferingTimeout, () {
+      _bufferingTimer = null;
+      if (player.state.buffering != true) {
+        return;
+      }
+      _onBufferingStuck();
+    });
+  }
+
+  /// 缓冲结束：取消计时
+  void _stopBufferingWatch() {
+    _bufferingTimer?.cancel();
+    _bufferingTimer = null;
+  }
+
+  /// 切换线路/重新加载时调用：清理全部看门狗状态
+  void resetBufferingWatch() {
+    _stopBufferingWatch();
+    _bufferingGraceTimer?.cancel();
+    _bufferingGraceTimer = null;
+    _bufferingRecoverCount = 0;
+    _lastBufferingRecoverAt = null;
+  }
+
+  /// 缓冲卡死：先原地恢复当前线路，多次失败后交给子类兜底
+  void _onBufferingStuck() {
+    // 距离上次恢复已过较长时间，说明之前的卡顿早已恢复，重新累计
+    final now = DateTime.now();
+    final last = _lastBufferingRecoverAt;
+    if (last != null && now.difference(last) > kBufferingRecoverWindow) {
+      _bufferingRecoverCount = 0;
+    }
+    _lastBufferingRecoverAt = now;
+    _bufferingRecoverCount += 1;
+    Log.w("播放卡缓冲超过${kBufferingTimeout.inSeconds}秒，"
+        "第$_bufferingRecoverCount次自动恢复");
+    if (_bufferingRecoverCount > kBufferingMaxRecover) {
+      _bufferingRecoverCount = 0;
+      bufferingStuck();
+      return;
+    }
+    onBufferingRecover();
+    // 恢复动作会重置看门狗，故宽限期必须在恢复之后设置
+    _bufferingGraceTimer?.cancel();
+    _bufferingGraceTimer = Timer(kBufferingGrace, () {
+      _bufferingGraceTimer = null;
+      // buffering 是状态流，宽限期内不会重复发事件；
+      // 若到期仍处于缓冲，必须主动续上计时，否则会漏判
+      if (player.state.buffering == true) {
+        _startBufferingWatch();
+      }
+    });
+  }
+
+  /// 原地恢复播放，由子类覆写（默认恢复播放）
+  void onBufferingRecover() {
+    player.play();
+  }
+
+  /// 原地恢复多次仍无效时的兜底动作，由子类覆写（如切换线路）
+  void bufferingStuck() {}
 
   void mediaEnd() {}
 

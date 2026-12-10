@@ -60,28 +60,96 @@ class WebScoketUtils {
 
   StreamSubscription<dynamic>? streamSubscription;
 
-  void connect({bool retry = false}) async {
-    close();
-    try {
-      var wsurl = url;
-      if (backupUrl != null && backupUrl!.isNotEmpty && retry) {
-        wsurl = backupUrl!;
-      }
-      webSocket = IOWebSocketChannel.connect(
-        wsurl,
-        connectTimeout: Duration(seconds: 10),
-        headers: headers,
-      );
+  /// 是否处于"期望连接"状态，close() 后为 false，用于丢弃过期的异步回调
+  bool _active = false;
 
-      await webSocket?.ready;
-      ready();
-    } catch (e) {
-      if (!retry) {
-        connect(retry: true);
+  /// 连接代次，每次 connect()/close() 递增，用于丢弃过期的握手结果
+  int _generation = 0;
+
+  /// 是否正在握手，避免重连定时器与进行中的握手重复调度
+  bool _connecting = false;
+
+  /// 判断回调是否仍属于当前有效的连接
+  bool _isCurrent(int generation) => _active && generation == _generation;
+
+  void connect({bool retry = false}) {
+    _active = true;
+    _connecting = false;
+    reconnectTime = 0;
+    _generation++;
+    // 只清理传输层与定时器，不修改 _active，避免取消进行中的重连调度
+    _cancelTimers();
+    _disposeTransport();
+    status = SocketStatus.closed;
+    unawaited(_connectGeneration(_generation, startWithBackup: retry));
+  }
+
+  /// 建立指定代次的连接，先主地址后备用地址
+  Future<void> _connectGeneration(
+    int generation, {
+    bool startWithBackup = false,
+  }) async {
+    if (!_isCurrent(generation)) {
+      return;
+    }
+    _connecting = true;
+
+    var candidates = <String>[url];
+    if (backupUrl != null && backupUrl!.isNotEmpty) {
+      if (startWithBackup) {
+        candidates.insert(0, backupUrl!);
+      } else {
+        candidates.add(backupUrl!);
+      }
+    }
+
+    Object? lastError;
+    for (var wsurl in candidates) {
+      if (!_isCurrent(generation)) {
+        _connecting = false;
         return;
       }
-      onError(e, e);
+      IOWebSocketChannel? channel;
+      try {
+        channel = IOWebSocketChannel.connect(
+          wsurl,
+          connectTimeout: const Duration(seconds: 10),
+          headers: headers,
+        );
+        await channel.ready;
+        // 握手期间可能已被 close() 或新的 connect() 取代
+        if (!_isCurrent(generation)) {
+          _discardCandidate(channel);
+          _connecting = false;
+          return;
+        }
+        webSocket = channel;
+        _connecting = false;
+        ready();
+        return;
+      } catch (e) {
+        lastError = e;
+        _discardCandidate(channel);
+      }
     }
+
+    _connecting = false;
+    if (!_isCurrent(generation)) {
+      return;
+    }
+    // 握手失败也要进入统一的重连流程，且累加重连次数
+    _handleFailure(lastError ?? StateError("WebSocket 连接失败"), generation);
+  }
+
+  /// 丢弃握手失败或已过期的连接，先消费 stream 再关闭，避免 sink.close 挂起
+  void _discardCandidate(IOWebSocketChannel? channel) {
+    if (channel == null) {
+      return;
+    }
+    try {
+      channel.stream.listen((_) {}, onError: (Object e, StackTrace s) {}).cancel();
+    } catch (_) {}
+    channel.sink.close().then((_) {}, onError: (Object e) {});
   }
 
   /// 连接完成
@@ -92,6 +160,7 @@ class WebScoketUtils {
       (data) => receiveMessage(data),
       onError: (e, s) => onError(e, s),
       onDone: onDone,
+      cancelOnError: true,
     );
 
     onReady?.call();
@@ -99,6 +168,7 @@ class WebScoketUtils {
   }
 
   void initHeartBeat() {
+    heartBeatTimer?.cancel();
     heartBeatTimer = Timer.periodic(
       Duration(milliseconds: heartBeatTime),
       (timer) {
@@ -114,16 +184,51 @@ class WebScoketUtils {
   }
 
   void onError(e, s) {
-    status = SocketStatus.failed;
-    onClose?.call(e.toString());
+    _handleFailure(e is Object ? e : StateError("$e"));
   }
 
   void onDone() {
-    if (status == SocketStatus.closed) {
+    _handleFailure(StateError("WebSocket 连接已断开"));
+  }
+
+  /// 统一的失败处理：握手失败、流错误、远端关闭都走这里
+  void _handleFailure(Object error, [int? generation]) {
+    if (generation != null && !_isCurrent(generation)) {
       return;
     }
-    onReconnect?.call();
-    reconnect();
+    if (!_active) {
+      return;
+    }
+    status = SocketStatus.failed;
+    onClose?.call(error.toString());
+    _disposeTransport();
+    _scheduleReconnect();
+  }
+
+  /// 调度一次重连，超过最大次数后彻底关闭
+  void _scheduleReconnect() {
+    if (!_active || reconnectTimer != null || _connecting) {
+      return;
+    }
+    if (reconnectTime >= maxReconnectTime) {
+      onClose?.call("重连超过最大次数，与服务器断开连接");
+      _active = false;
+      _generation++;
+      status = SocketStatus.closed;
+      _cancelTimers();
+      _disposeTransport();
+      return;
+    }
+    reconnectTime++;
+    // 单次定时器，失败后由 _handleFailure 再次调度，避免周期任务反复触发
+    reconnectTimer = Timer(const Duration(seconds: 5), () {
+      reconnectTimer = null;
+      if (!_active) {
+        return;
+      }
+      onReconnect?.call();
+      unawaited(_connectGeneration(_generation));
+    });
   }
 
   void sendMessage(dynamic message) {
@@ -133,32 +238,37 @@ class WebScoketUtils {
   }
 
   void close() {
+    _active = false;
+    _connecting = false;
+    _generation++;
     status = SocketStatus.closed;
+    _cancelTimers();
+    _disposeTransport();
+  }
 
-    streamSubscription?.cancel();
-
+  void _cancelTimers() {
     reconnectTimer?.cancel();
     reconnectTimer = null;
-
-    webSocket?.sink.close();
 
     heartBeatTimer?.cancel();
     heartBeatTimer = null;
   }
 
+  void _disposeTransport() {
+    streamSubscription?.cancel();
+    streamSubscription = null;
+
+    var socket = webSocket;
+    webSocket = null;
+    socket?.sink.close().then((_) {}, onError: (Object e) {});
+  }
+
+  /// 兼容旧调用：按一次断线处理
   void reconnect() {
-    status = SocketStatus.closed;
-    if (reconnectTime < maxReconnectTime) {
-      reconnectTime++;
-      reconnectTimer ??= Timer.periodic(Duration(seconds: 5), (timer) {
-        connect();
-      });
-    } else {
-      onClose?.call("重连超过最大次数，与服务器断开连接");
-      reconnectTimer?.cancel();
-      reconnectTimer = null;
-      close();
+    if (!_active) {
       return;
     }
+    status = SocketStatus.closed;
+    _scheduleReconnect();
   }
 }

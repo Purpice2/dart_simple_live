@@ -390,6 +390,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   void getPlayUrl() async {
+    // 重新拉取播放地址属于全新加载，重置卡缓冲看门狗
+    resetBufferingWatch();
     playUrls.clear();
     currentQualityInfo.value = qualites[currentQuality].quality;
     currentLineInfo.value = "";
@@ -413,6 +415,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineIndex = index;
     //重置错误次数
     mediaErrorRetryCount = 0;
+    // 换线路属于全新加载，重置卡缓冲看门狗
+    resetBufferingWatch();
     setPlayer();
   }
 
@@ -442,6 +446,56 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   @override
+  void onBufferingRecover() {
+    // 卡缓冲先原地重开当前线路，成本最低
+    Log.d("卡缓冲自动恢复：重开线路${currentLineIndex + 1}");
+    setPlayer();
+  }
+
+  @override
+  void bufferingStuck() {
+    // 原地重开多次无效，换下一条线路；已是最后一条则重新拉取播放地址
+    if (playUrls.length - 1 > currentLineIndex) {
+      Log.d("卡缓冲自动恢复失败，切换到下一条线路");
+      changePlayLine(currentLineIndex + 1);
+    } else {
+      Log.d("卡缓冲自动恢复失败，重新获取播放地址");
+      mediaErrorRetryCount = 0;
+      getPlayUrl();
+    }
+  }
+
+  bool _confirmingLiveEnd = false;
+
+  /// 所有线路都播不出来时，向服务器确认主播是否真的下播。
+  /// 直播流异常（断流、CDN 抖动）也会走到这里，不能直接判定为下播。
+  Future<void> confirmLiveEnd() async {
+    // 确认过程可能被重复触发，避免并发请求
+    if (_confirmingLiveEnd) {
+      return;
+    }
+    _confirmingLiveEnd = true;
+    mediaErrorRetryCount = 0;
+    try {
+      var roomDetail =
+          await site.liveSite.getRoomDetail(roomId: rxRoomId.value);
+      if (!roomDetail.status && !roomDetail.isRecord) {
+        liveStatus.value = false;
+        return;
+      }
+      // 仍在直播，说明只是流地址失效，重新拉取播放地址
+      Log.d("确认主播仍在直播，重新获取播放地址");
+      getPlayUrl();
+    } catch (e) {
+      // 请求失败无法判断真实状态，保持现状并重试，避免误判下播
+      Log.logPrint(e);
+      getPlayUrl();
+    } finally {
+      _confirmingLiveEnd = false;
+    }
+  }
+
+  @override
   void mediaEnd() async {
     super.mediaEnd();
     if (mediaErrorRetryCount < 2) {
@@ -457,9 +511,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
 
     Log.d("播放结束");
-    // 遍历线路，如果全部链接都断开就是直播结束了
+    // 遍历线路，全部线路都断开时向服务器确认，避免把断流误判为下播
     if (playUrls.length - 1 == currentLineIndex) {
-      liveStatus.value = false;
+      confirmLiveEnd();
     } else {
       changePlayLine(currentLineIndex + 1);
 
@@ -486,6 +540,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (playUrls.length - 1 == currentLineIndex) {
       errorMsg.value = "播放失败";
       SmartDialog.showToast("播放失败:$error");
+      // 全部线路都失败时向服务器确认，避免把断流误判为下播
+      confirmLiveEnd();
     } else {
       //currentLineIndex += 1;
       //setPlayer();
